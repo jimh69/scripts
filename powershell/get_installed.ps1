@@ -1,19 +1,18 @@
 <#
 .SYNOPSIS
     Fast inventory: harvest winget/choco installs from history, match to registry,
-    emit Markdown. No per-app winget/choco calls in the hot path.
+    emit one merged Markdown table. No per-app external calls.
 #>
 
 # ---------------------------------------------------------------------------
-# 1. Harvest install commands from history  (fast: single file read + regex)
+# 1. Harvest install commands from history
 # ---------------------------------------------------------------------------
 $historyPath = (Get-PSReadlineOption).HistorySavePath
 $historyHits = [System.Collections.Generic.List[object]]::new()
 
 if (Test-Path $historyPath) {
-    # Precompile regexes once
-    $reWinget = [regex]'^\s*winget\s+(?:install|add)\s+(.+)$'
-    $reChoco  = [regex]'^\s*choco(?:latey)?(?:\.exe)?\s+install\s+(.+)$'
+    $reWinget   = [regex]'^\s*winget\s+(?:install|add)\s+(.+)$'
+    $reChoco    = [regex]'^\s*choco(?:latey)?(?:\.exe)?\s+install\s+(.+)$'
     $reWingetId = [regex]'--id\s+("?)([^\s"]+)\1'
 
     foreach ($line in [System.IO.File]::ReadLines($historyPath)) {
@@ -48,22 +47,35 @@ if (Test-Path $historyPath) {
     }
 }
 
-# Deduplicate by source+package; prefer first occurrence
+# Deduplicate; build a list of known packages (original + normalized + tokens)
 $seen = @{}
-$knownByNorm = @{}   # normalized package name -> command (for matching)
+$known = [System.Collections.Generic.List[object]]::new()
 foreach ($h in $historyHits) {
     $key = "$($h.Source)|$($h.Package.ToLower())"
-    if (-not $seen.ContainsKey($key)) {
-        $seen[$key] = $true
-        $norm = ($h.Package.ToLower() -replace '[^a-z0-9]', '')
-        if ($norm -and -not $knownByNorm.ContainsKey($norm)) {
-            $knownByNorm[$norm] = $h.Command
-        }
-    }
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+
+    $orig = $h.Package
+    $norm = ($orig.ToLower() -replace '[^a-z0-9]', '')
+
+    # Tokens: split on non-alphanumerics, then split camelCase transitions
+    $tokens = @(
+        $orig -split '[^A-Za-z0-9]+' |
+        ForEach-Object { $_ -split '(?<=[a-z0-9])(?=[A-Z])' } |
+        Where-Object { $_ } |
+        ForEach-Object { $_.ToLower() }
+    )
+
+    $known.Add([PSCustomObject]@{
+        Package  = $orig
+        Norm     = $norm
+        Tokens   = $tokens
+        Command  = $h.Command
+    })
 }
 
 # ---------------------------------------------------------------------------
-# 2. Registry inventory (fast: registry reads only)
+# 2. Registry inventory
 # ---------------------------------------------------------------------------
 $paths = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -71,7 +83,6 @@ $paths = @(
     'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
     'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )
-
 $rawApps = foreach ($path in $paths) {
     Get-ItemProperty $path -ErrorAction SilentlyContinue | Where-Object {
         $_.DisplayName -and -not $_.SystemComponent -and
@@ -81,51 +92,76 @@ $rawApps = foreach ($path in $paths) {
 $uniqueApps = $rawApps | Sort-Object DisplayName -Unique
 
 # ---------------------------------------------------------------------------
-# 3. Match registry apps against the known-good command map (string ops only)
+# 3. Match each registry app against the known list
 # ---------------------------------------------------------------------------
-function Normalize ($s) {
-    if (-not $s) { return '' }
-    ($s.ToLower() -replace '[^a-z0-9]', '')
+function Normalize ($s) { if (-not $s) { return '' }; ($s.ToLower() -replace '[^a-z0-9]', '') }
+
+function Get-AppTokens ($s) {
+    if (-not $s) { return @() }
+    @(
+        $s -split '[^A-Za-z0-9]+' |
+        ForEach-Object { $_ -split '(?<=[a-z0-9])(?=[A-Z])' } |
+        Where-Object { $_ } |
+        ForEach-Object { $_.ToLower() }
+    )
 }
 
-$results = foreach ($app in $uniqueApps) {
-    $norm = Normalize $app.DisplayName
-    $cmd  = ''
+$results = [System.Collections.Generic.List[object]]::new()
+$usedCommands = @{}
 
-    # Exact normalized match first
-    if ($knownByNorm.ContainsKey($norm)) {
-        $cmd = $knownByNorm[$norm]
+foreach ($app in $uniqueApps) {
+    $norm   = Normalize $app.DisplayName
+    $tokens = Get-AppTokens $app.DisplayName
+    $cmd    = ''
+
+    # Tier 1: exact normalized match
+    $exact = $known | Where-Object { $_.Norm -eq $norm } | Select-Object -First 1
+    if ($exact) {
+        $cmd = $exact.Command
     } else {
-        # Substring match: known package name contained in display name or vice versa
-        foreach ($k in $knownByNorm.Keys) {
-            if ($k.Length -ge 3 -and ($norm.Contains($k) -or $k.Contains($norm))) {
-                $cmd = $knownByNorm[$k]
-                break
-            }
+        # Tier 2: whole-token overlap (registry tokens vs package tokens).
+        # Accept only if the shorter token set is a subset of the longer one
+        # AND the shorter has >=1 token of length >= 3 (avoids "git" -> "github").
+        $candidates = foreach ($k in $known) {
+            if (-not $k.Tokens -or -not $tokens) { continue }
+            $short, $long = if ($k.Tokens.Count -le $tokens.Count) { $k.Tokens, $tokens } else { $tokens, $k.Tokens }
+            # every token of the short side must appear in the long side
+            $allIn = $true
+            foreach ($t in $short) { if ($long -notcontains $t) { $allIn = $false; break } }
+            if (-not $allIn) { continue }
+            if (-not ($short | Where-Object { $_.Length -ge 3 })) { continue }
+            [PSCustomObject]@{ Known = $k; Score = $short.Count }
         }
+        # Prefer the most specific (highest token count of the short side)
+        $best = $candidates | Sort-Object Score -Descending | Select-Object -First 1
+        if ($best) { $cmd = $best.Known.Command }
     }
 
-    [PSCustomObject]@{
+    $results.Add([PSCustomObject]@{
         DisplayName    = $app.DisplayName
         Version        = $app.DisplayVersion
         InstallCommand = $cmd
-    }
+    })
+    if ($cmd) { $usedCommands[$cmd] = $true }
 }
 
 # ---------------------------------------------------------------------------
-# 4. Which history packages were NOT matched to a registry app?
+# 4. Merge in unmatched history entries as extra rows
 # ---------------------------------------------------------------------------
-$matchedCommands = @{}
-foreach ($r in $results) { if ($r.InstallCommand) { $matchedCommands[$r.InstallCommand] = $true } }
-
-$unmatchedHistory = foreach ($h in $historyHits) {
-    if (-not $matchedCommands.ContainsKey($h.Command)) { $h }
+foreach ($h in ($historyHits | Sort-Object Source, Package -Unique)) {
+    if ($usedCommands.ContainsKey($h.Command)) { continue }
+    $results.Add([PSCustomObject]@{
+        DisplayName    = $h.Package
+        Version        = ''          # blank per request
+        InstallCommand = $h.Command
+    })
 }
-$unmatchedHistory = $unmatchedHistory | Sort-Object Source, Package -Unique
 
 # ---------------------------------------------------------------------------
-# 5. Markdown output
+# 5. Markdown: one table
 # ---------------------------------------------------------------------------
+$results = $results | Sort-Object DisplayName
+
 $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine('| Application | Version | Install command |')
 [void]$sb.AppendLine('|---|---|---|')
@@ -136,23 +172,10 @@ foreach ($r in $results) {
     [void]$sb.AppendLine("| $name | $ver | $cmd |")
 }
 
-if ($unmatchedHistory) {
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('### In history but not matched to a registry entry')
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('| Source | Package | Command |')
-    [void]$sb.AppendLine('|---|---|---|')
-    foreach ($h in $unmatchedHistory) {
-        $cmd = '`' + ($h.Command -replace '\|', '\|') + '`'
-        [void]$sb.AppendLine("| $($h.Source) | $($h.Package) | $cmd |")
-    }
-}
-
 $out = "$env:USERPROFILE\Desktop\InstalledSoftware_ReinstallList.md"
 $sb.ToString() | Set-Content -Path $out -Encoding UTF8
 
 Write-Host "Wrote: $out" -ForegroundColor Green
-Write-Host "  Apps            : $($results.Count)"
+Write-Host "  Rows            : $($results.Count)"
 Write-Host "  With command    : $(($results | Where-Object InstallCommand).Count)"
-Write-Host "  History hits    : $($historyHits.Count)"
-Write-Host "  Unmatched hist. : $($unmatchedHistory.Count)"
+Write-Host "  History-only    : $(($results | Where-Object { -not $_.Version -and $_.InstallCommand }).Count)"
