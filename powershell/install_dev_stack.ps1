@@ -4,8 +4,24 @@
 # Focus: IDEs, CLIs, runtimes, databases, containers/K8s tooling, observability, WSL
 # Run: powershell -ExecutionPolicy Bypass -File .\Install-DevStack.ps1
 
+param(
+    [Parameter(Mandatory=$false)]
+    [string]$InstallDir = "C:\Tools\"
+)
+
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
+
+# If InstallDir not explicitly provided and running interactively, prompt user
+if (-not $PSBoundParameters.ContainsKey('InstallDir') -and [System.Environment]::UserInteractive) {
+    $userInput = Read-Host "Enter installation directory for tools (default: C:\Tools\)"
+    if (-not [string]::IsNullOrWhiteSpace($userInput)) {
+        $InstallDir = $userInput
+    }
+}
+
+# Ensure InstallDir ends with a backslash
+$InstallDir = $InstallDir.TrimEnd('\') + '\'
 
 function Write-Section($msg) {
     Write-Host "`n========================================" -ForegroundColor Cyan
@@ -192,7 +208,7 @@ Install-WingetPkg -Id "GitHub.cli" -Name "GitHub CLI (gh)"
 # fj (Forgejo CLI) – pre-built Windows binary from Codeberg/forgejo-contrib
 Write-Host "→ fj (Forgejo CLI): downloading Windows binary ..." -ForegroundColor Yellow
 try {
-    $fjDir = "C:\Tools\fj"
+    $fjDir = Join-Path $InstallDir "fj"
     New-Item -ItemType Directory -Force -Path $fjDir | Out-Null
     $fjRel = Invoke-RestMethod -Uri "https://codeberg.org/api/v1/repos/forgejo-contrib/forgejo-cli/releases/latest" -Headers @{ "User-Agent" = "DevStack" }
     $fjAsset = $fjRel.assets | Where-Object { $_.name -match "x86_64.*windows.*\.zip$|windows.*x86_64.*\.zip$|\.exe$" } | Select-Object -First 1
@@ -280,7 +296,7 @@ try {
             # manual fallback
             $duckUrl = "https://github.com/duckdb/duckdb/releases/latest/download/duckdb-cli-windows-amd64.zip"
             $duckZip = "$env:TEMP\duckdb.zip"
-            $duckDir = "C:\Tools\duckdb"
+            $duckDir = Join-Path $InstallDir "duckdb"
             Invoke-WebRequest -Uri $duckUrl -OutFile $duckZip -ErrorAction Stop
             Expand-Archive -Path $duckZip -DestinationPath $duckDir -Force
             Remove-Item $duckZip -Force -ErrorAction SilentlyContinue
@@ -332,7 +348,7 @@ if ($jdkRoot -and (Test-Path "$jdkRoot\bin\java.exe")) {
 $mavenVersion = "3.9.9"   # update version + hash together; check https://maven.apache.org/download.cgi
 $mavenSha256 = "4EC3F26FB1A692473AEA0235C300BD20F0F9FE741947C82C1234CEFD76AC3A3C"
 $mavenZip = "$env:TEMP\apache-maven-$mavenVersion-bin.zip"
-$mavenRoot = "C:\Tools\apache-maven-$mavenVersion"
+$mavenRoot = Join-Path $InstallDir "apache-maven-$mavenVersion"
 
 if (-not (Test-Path "$mavenRoot\bin\mvn.cmd")) {
     Write-Host "Downloading Apache Maven $mavenVersion ..." -ForegroundColor Cyan
@@ -341,8 +357,8 @@ if (-not (Test-Path "$mavenRoot\bin\mvn.cmd")) {
                           -OutFile $mavenZip -UseBasicParsing -ErrorAction Stop
         $mavenActual = (Get-FileHash $mavenZip -Algorithm SHA256).Hash
         if ($mavenActual -ne $mavenSha256) { throw "SHA256 mismatch for Maven zip (expected $mavenSha256, got $mavenActual)" }
-        New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
-        Expand-Archive -Path $mavenZip -DestinationPath "C:\Tools" -Force
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        Expand-Archive -Path $mavenZip -DestinationPath $InstallDir -Force
         Remove-Item $mavenZip -Force
     } catch {
         Remove-Item $mavenZip -Force -ErrorAction SilentlyContinue
@@ -362,7 +378,7 @@ if (Test-Path "$mavenRoot\bin\mvn.cmd") {
 $tomcatVersion = "11.0.30"   # update version + hash together; check https://tomcat.apache.org/
 $tomcatSha256 = "7DD0A748ABB3F572DBE6CC69778373F9579BDADB5FE78E046837DB0593150E41"
 $tomcatZip = "$env:TEMP\apache-tomcat-$tomcatVersion-windows-x64.zip"
-$tomcatRoot = "C:\Tools\apache-tomcat-$tomcatVersion"
+$tomcatRoot = Join-Path $InstallDir "apache-tomcat-$tomcatVersion"
 
 if (-not (Test-Path "$tomcatRoot\bin\catalina.bat")) {
     Write-Host "Downloading Apache Tomcat $tomcatVersion ..." -ForegroundColor Cyan
@@ -371,8 +387,8 @@ if (-not (Test-Path "$tomcatRoot\bin\catalina.bat")) {
                           -OutFile $tomcatZip -UseBasicParsing -ErrorAction Stop
         $tomcatActual = (Get-FileHash $tomcatZip -Algorithm SHA256).Hash
         if ($tomcatActual -ne $tomcatSha256) { throw "SHA256 mismatch for Tomcat zip (expected $tomcatSha256, got $tomcatActual)" }
-        New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
-        Expand-Archive -Path $tomcatZip -DestinationPath "C:\Tools" -Force
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        Expand-Archive -Path $tomcatZip -DestinationPath $InstallDir -Force
         Remove-Item $tomcatZip -Force
     } catch {
         Remove-Item $tomcatZip -Force -ErrorAction SilentlyContinue
@@ -425,7 +441,7 @@ try {
     $trAsset = $trRel.assets | Where-Object { $_.name -match "windows_amd64\.zip" } | Select-Object -First 1
     if ($trAsset) {
         $trZip = "$env:TEMP\traefik.zip"
-        $trDir = "C:\Tools\traefik"
+        $trDir = Join-Path $InstallDir "traefik"
         Invoke-WebRequest -Uri $trAsset.browser_download_url -OutFile $trZip -ErrorAction Stop
         # Verify against the release checksums file before extracting/running anything
         $trSumsUrl = $trAsset.browser_download_url -replace '_windows_amd64\.zip$', '_checksums.txt'
