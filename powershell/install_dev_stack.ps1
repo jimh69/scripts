@@ -13,21 +13,60 @@ function Write-Section($msg) {
     Write-Host "========================================`n" -ForegroundColor Cyan
 }
 
+$script:Failures = New-Object System.Collections.Generic.List[string]
+function Add-Failure {
+    param([string]$Message)
+    $script:Failures.Add($Message)
+    Write-Host "  ✗ $Message" -ForegroundColor Red
+}
+
+function Test-InstallerSignature {
+    param([string]$Path)
+    $sig = Get-AuthenticodeSignature -FilePath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $sig -or $sig.Status -eq 'NotSigned') {
+        Write-Host "  ⚠ Installer is unsigned; continuing without Authenticode verification: $Path" -ForegroundColor DarkYellow
+        return $true
+    }
+    if ($sig.Status -eq 'Valid') { return $true }
+    Add-Failure "Installer signature check failed ($($sig.Status)): $Path"
+    return $false
+}
+
+function Invoke-Installer {
+    param(
+        [string]$FilePath,
+        [string]$Arguments,
+        [string]$Name
+    )
+    $proc = Start-Process $FilePath -ArgumentList $Arguments -Wait -PassThru
+    if ($proc.ExitCode -in @(0, 3010)) {
+        Write-Host "  ✓ $Name installer finished (exit $($proc.ExitCode))" -ForegroundColor Green
+        if ($proc.ExitCode -eq 3010) { Write-Host "    (reboot required to complete)" -ForegroundColor DarkYellow }
+    } else {
+        Add-Failure "$Name installer failed (exit $($proc.ExitCode))"
+    }
+}
+
 function Install-WingetPkg {
     param(
         [Parameter(Mandatory=$true)][string]$Id,
         [string]$Name = $Id
     )
+    winget list -e --id $Id --accept-source-agreements *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "  ✓ $Name already installed ($Id)" -ForegroundColor Green
+        return
+    }
     Write-Host "→ Installing $Name ($Id) ..." -ForegroundColor Yellow
     try {
         winget install -e --id $Id --accept-package-agreements --accept-source-agreements --disable-interactivity
         if ($LASTEXITCODE -eq 0) {
             Write-Host "  ✓ $Name installed" -ForegroundColor Green
         } else {
-            Write-Host "  ⚠ $Name may already be installed or failed (exit $LASTEXITCODE)" -ForegroundColor DarkYellow
+            Add-Failure "$Name install failed (winget exit $LASTEXITCODE, id $Id)"
         }
     } catch {
-        Write-Host "  ✗ Failed: $_" -ForegroundColor Red
+        Add-Failure "$Name install failed: $_"
     }
 }
 
@@ -48,17 +87,24 @@ function Add-ToPath {
     )
     if (-not (Test-Path $Dir)) { return }
     $current = [Environment]::GetEnvironmentVariable("Path", $Scope)
-    if ($current -notlike "*$Dir*") {
-        $new = if ([string]::IsNullOrWhiteSpace($current)) { $Dir } else { "$current;$Dir" }
-        [Environment]::SetEnvironmentVariable("Path", $new, $Scope)
-        $env:Path += ";$Dir"
-        Write-Host "Added to $Scope PATH: $Dir" -ForegroundColor Green
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace($current)) {
+        $parts = @($current -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
-}
-
-function Refresh-Path {
-    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" +
-                [System.Environment]::GetEnvironmentVariable("Path","User")
+    $normalized = $Dir.TrimEnd('\')
+    if ($parts | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized }) { return }
+    $parts += $Dir
+    try {
+        [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), $Scope)
+    } catch {
+        Write-Host "  ⚠ Failed to update $Scope PATH for ${Dir}: $_" -ForegroundColor DarkYellow
+        return
+    }
+    $sessionParts = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if (-not ($sessionParts | Where-Object { $_.Trim().TrimEnd('\') -ieq $normalized })) {
+        $env:Path = (@($sessionParts) + $Dir) -join ';'
+    }
+    Write-Host "Added to $Scope PATH: $Dir" -ForegroundColor Green
 }
 
 # ------------------------------------------------------------
@@ -69,11 +115,19 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+# Refresh PATH helper
+function Refresh-Path {
+    $parts = @('Machine','User') | ForEach-Object {
+        $value = [System.Environment]::GetEnvironmentVariable("Path", $_)
+        if (-not [string]::IsNullOrWhiteSpace($value)) { $value -split ';' }
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $env:Path = $parts -join ';'
+}
+
 # ------------------------------------------------------------
 Write-Section "1. IDEs – VS Code, OpenIDEA, Zed, Theia"
 # ------------------------------------------------------------
 Install-WingetPkg -Id "Microsoft.VisualStudioCode" -Name "Visual Studio Code"
-
 # OpenIDEA (Rust-based IntelliJ-style open-source IDE) – no official winget yet → download latest MSI/setup
 Write-Host "→ OpenIDEA: downloading latest Windows installer from GitHub releases ..." -ForegroundColor Yellow
 try {
@@ -81,46 +135,56 @@ try {
     $oiAsset = $oiRel.assets | Where-Object { $_.name -match "x64.*setup\.exe|x64.*\.msi" } | Select-Object -First 1
     if ($oiAsset) {
         $oiPath = "$env:TEMP\$($oiAsset.name)"
-        Invoke-WebRequest -Uri $oiAsset.browser_download_url -OutFile $oiPath
-        if ($oiPath -match "\.msi$") {
-            Start-Process msiexec.exe -ArgumentList "/i `"$oiPath`" /qn" -Wait
-        } else {
-            Start-Process $oiPath -ArgumentList "/S" -Wait
+        Invoke-WebRequest -Uri $oiAsset.browser_download_url -OutFile $oiPath -ErrorAction Stop
+        if (Test-InstallerSignature $oiPath) {
+            if ($oiAsset.name -match "\.msi$") {
+                Invoke-Installer -FilePath msiexec.exe -Arguments "/i `"$oiPath`" /qn" -Name "OpenIDEA"
+            } else {
+                Invoke-Installer -FilePath $oiPath -Arguments "/S" -Name "OpenIDEA"
+            }
         }
-        Write-Host "  ✓ OpenIDEA installer launched" -ForegroundColor Green
     } else {
-        Write-Host "  ⚠ Could not locate OpenIDEA Windows asset – download manually from https://openidea.sh or GitHub releases" -ForegroundColor DarkYellow
+        Add-Failure "OpenIDEA: could not locate Windows asset – download manually from https://openidea.sh or GitHub releases"
     }
 } catch {
-    Write-Host "  ⚠ OpenIDEA download failed: $_ – install manually from https://openidea.sh" -ForegroundColor DarkYellow
+    Add-Failure "OpenIDEA download/install failed: $_ – install manually from https://openidea.sh"
 }
 
 Install-WingetPkg -Id "ZedIndustries.Zed" -Name "Zed"
-
 # Theia IDE (Eclipse Theia desktop) – download official Windows setup
 Write-Host "→ Theia IDE: downloading latest Windows installer ..." -ForegroundColor Yellow
 try {
     $theiaUrl = "https://download.eclipse.org/theia/ide/latest/windows/TheiaIDESetup.exe"
     $theiaPath = "$env:TEMP\TheiaIDESetup.exe"
     Invoke-WebRequest -Uri $theiaUrl -OutFile $theiaPath -ErrorAction Stop
-    Start-Process $theiaPath -ArgumentList "/S" -Wait
-    Write-Host "  ✓ Theia IDE installer launched (silent if supported)" -ForegroundColor Green
+    if (Test-InstallerSignature $theiaPath) {
+        Invoke-Installer -FilePath $theiaPath -Arguments "/S" -Name "Theia IDE"
+    }
 } catch {
-    Write-Host "  ⚠ Theia download failed. Get it from https://theia-ide.org/ or https://download.eclipse.org/theia/ide/latest/windows/" -ForegroundColor DarkYellow
+    Add-Failure "Theia IDE download/install failed: $_ – get it from https://theia-ide.org/ or https://download.eclipse.org/theia/ide/latest/windows/"
 }
 
 # ------------------------------------------------------------
-Write-Section "6. Runtimes – Node, Python"
+Write-Section "2. Runtimes – Node, Python"
 # ------------------------------------------------------------
 Install-WingetPkg -Id "OpenJS.NodeJS.LTS" -Name "Node.js LTS"
 
 Install-WingetPkg -Id "9NQ7512CXL7T" -Name "Python Install Manager (PEP 773)"
-py install default
 
 Refresh-Path
+if (Get-Command py -ErrorAction SilentlyContinue) {
+    py install default
+    if ($LASTEXITCODE -ne 0) {
+        Add-Failure "'py install default' failed (exit $LASTEXITCODE)"
+    } else {
+        Write-Host "  ✓ Python default set (py install default)" -ForegroundColor Green
+    }
+} else {
+    Add-Failure "Python launcher 'py' not found after installing Python Install Manager – reopen the terminal and run: py install default"
+}
 
 # ------------------------------------------------------------
-Write-Section "2. Git + GitHub CLI + Forgejo CLI (fj)"
+Write-Section "3. Git + GitHub CLI + Forgejo CLI (fj)"
 # ------------------------------------------------------------
 Install-WingetPkg -Id "Git.Git" -Name "Git"
 Install-WingetPkg -Id "GitHub.cli" -Name "GitHub CLI (gh)"
@@ -128,64 +192,68 @@ Install-WingetPkg -Id "GitHub.cli" -Name "GitHub CLI (gh)"
 # fj (Forgejo CLI) – pre-built Windows binary from Codeberg/forgejo-contrib
 Write-Host "→ fj (Forgejo CLI): downloading Windows binary ..." -ForegroundColor Yellow
 try {
-    $fjDir = "$env:LOCALAPPDATA\fj"
+    $fjDir = "C:\Tools\fj"
     New-Item -ItemType Directory -Force -Path $fjDir | Out-Null
-    # Using the known forgejo-cli releases pattern (x86_64 Windows)
     $fjRel = Invoke-RestMethod -Uri "https://codeberg.org/api/v1/repos/forgejo-contrib/forgejo-cli/releases/latest" -Headers @{ "User-Agent" = "DevStack" }
-    $fjAsset = $fjRel.assets | Where-Object { $_.name -match "windows|win.*x86_64|x86_64.*windows" -or $_.name -match "\.exe$" } | Select-Object -First 1
-    if (-not $fjAsset) {
-        # fallback: try common naming
-        Write-Host "  Looking for binary on releases page..." -ForegroundColor DarkYellow
-    }
+    $fjAsset = $fjRel.assets | Where-Object { $_.name -match "x86_64.*windows.*\.zip$|windows.*x86_64.*\.zip$|\.exe$" } | Select-Object -First 1
     if ($fjAsset) {
-        $fjPath = "$fjDir\fj.exe"
-        Invoke-WebRequest -Uri $fjAsset.browser_download_url -OutFile $fjPath
-        # Add to user PATH if not present
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -notlike "*$fjDir*") {
-            [Environment]::SetEnvironmentVariable("Path", "$userPath;$fjDir", "User")
+        $fjDownload = Join-Path $env:TEMP $fjAsset.name
+        Invoke-WebRequest -Uri $fjAsset.browser_download_url -OutFile $fjDownload -ErrorAction Stop
+        if ($fjAsset.name -match "\.zip$") {
+            Expand-Archive -Path $fjDownload -DestinationPath $fjDir -Force
+            Remove-Item $fjDownload -Force -ErrorAction SilentlyContinue
+        } elseif (-not (Test-Path "$fjDir\fj.exe")) {
+            Move-Item $fjDownload "$fjDir\fj.exe" -Force
         }
-        Write-Host "  ✓ fj installed to $fjDir" -ForegroundColor Green
+        $fjExe = Get-ChildItem $fjDir -Recurse -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($fjExe) {
+            if ($fjExe.FullName -ne "$fjDir\fj.exe") { Move-Item $fjExe.FullName "$fjDir\fj.exe" -Force }
+            Add-ToPath -Dir $fjDir -Scope Machine
+            Write-Host "  ✓ fj installed to $fjDir" -ForegroundColor Green
+        } else {
+            Add-Failure "fj: no .exe found in downloaded asset $($fjAsset.name)"
+        }
     } else {
-        Write-Host "  ⚠ fj binary not auto-detected. Download from https://codeberg.org/forgejo-contrib/forgejo-cli/releases and place fj.exe in PATH" -ForegroundColor DarkYellow
-        Write-Host "    Alternative: cargo install --locked forgejo-cli (requires Rust)" -ForegroundColor DarkYellow
+        Add-Failure "fj binary not auto-detected. Download from https://codeberg.org/forgejo-contrib/forgejo-cli/releases and place fj.exe in PATH (alternative: cargo install --locked forgejo-cli)"
     }
 } catch {
-    Write-Host "  ⚠ fj install skipped: $_" -ForegroundColor DarkYellow
+    Add-Failure "fj install failed: $_"
 }
 
 # ------------------------------------------------------------
-Write-Section "3. Podman + Podman Desktop"
+Write-Section "4. Podman + Podman Desktop"
 # ------------------------------------------------------------
 Install-WingetPkg -Id "RedHat.Podman" -Name "Podman"
 Install-WingetPkg -Id "RedHat.Podman-Desktop" -Name "Podman Desktop"
 
 # ------------------------------------------------------------
-Write-Section "4. Agent / AI CLIs – Copilot, Cline, OpenCode, Open WebUI"
+Write-Section "5. Agent / AI CLIs – Copilot, Cline, OpenCode, Open WebUI"
 # ------------------------------------------------------------
-# GitHub Copilot CLI (requires gh + authentication later)
-Write-Host "→ GitHub Copilot CLI (via gh extension) ..." -ForegroundColor Yellow
-try {
-    gh extension install github/gh-copilot 2>$null
-    Write-Host "  ✓ gh-copilot extension installed (run 'gh copilot' after 'gh auth login')" -ForegroundColor Green
-} catch {
-    Write-Host "  ⚠ Install GitHub CLI first, then: gh extension install github/gh-copilot" -ForegroundColor DarkYellow
-}
+# GitHub Copilot CLI (the gh-copilot extension is archived upstream; use the standalone CLI)
+Install-WingetPkg -Id "GitHub.Copilot" -Name "GitHub Copilot CLI"
 
 Write-Host "→ Cline CLI (npm) ..." -ForegroundColor Yellow
 try {
     npm install -g cline
-    Write-Host "  ✓ Cline CLI installed (cline auth / cline)" -ForegroundColor Green
+    if ($LASTEXITCODE -ne 0) {
+        Add-Failure "Cline CLI install failed (npm exit $LASTEXITCODE) – ensure Node is on PATH and retry: npm i -g cline"
+    } else {
+        Write-Host "  ✓ Cline CLI installed (cline auth / cline)" -ForegroundColor Green
+    }
 } catch {
-    Write-Host "  ⚠ Cline CLI failed – ensure Node is on PATH and retry: npm i -g cline" -ForegroundColor DarkYellow
+    Add-Failure "Cline CLI failed: $_ – ensure Node is on PATH and retry: npm i -g cline"
 }
 
 Write-Host "→ OpenCode CLI (npm) ..." -ForegroundColor Yellow
 try {
     npm install -g @opencode/cli
-    Write-Host "  ✓ OpenCode CLI installed" -ForegroundColor Green
+    if ($LASTEXITCODE -ne 0) {
+        Add-Failure "OpenCode CLI install failed (npm exit $LASTEXITCODE). Alternatives: scoop install opencode or download from https://opencode.ai/download"
+    } else {
+        Write-Host "  ✓ OpenCode CLI installed" -ForegroundColor Green
+    }
 } catch {
-    Write-Host "  ⚠ OpenCode CLI failed. Alternatives: scoop install opencode or download from https://opencode.ai/download" -ForegroundColor DarkYellow
+    Add-Failure "OpenCode CLI failed: $_ – alternatives: scoop install opencode or https://opencode.ai/download"
 }
 
 # Open WebUI – typically run via container (Podman) or pip; we prepare both
@@ -195,32 +263,36 @@ Write-Host "    podman run -d -p 3000:8080 -v open-webui:/app/backend/data --nam
 Write-Host "  Or pip (Python required): pip install open-webui" -ForegroundColor White
 
 # ------------------------------------------------------------
-Write-Section "5. Databases – SQLite, PostgreSQL, DuckDB"
+Write-Section "6. Databases – SQLite, PostgreSQL, DuckDB"
 # ------------------------------------------------------------
 # SQLite is usually already present or comes with many tools; install CLI if available
 Install-WingetPkg -Id "SQLite.SQLite" -Name "SQLite"   # may vary; fallback below
 Write-Host "→ DuckDB CLI ..." -ForegroundColor Yellow
 try {
-    # DuckDB has winget in many cases
-    winget install -e --id DuckDB.cli --accept-package-agreements --accept-source-agreements --disable-interactivity 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        # manual fallback
-        $duckUrl = "https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-windows-amd64.zip"
-        $duckZip = "$env:TEMP\duckdb.zip"
-        $duckDir = "$env:LOCALAPPDATA\duckdb"
-        Invoke-WebRequest -Uri $duckUrl -OutFile $duckZip
-        Expand-Archive -Path $duckZip -DestinationPath $duckDir -Force
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -notlike "*$duckDir*") {
-            [Environment]::SetEnvironmentVariable("Path", "$userPath;$duckDir", "User")
+    winget list -e --id DuckDB.cli --accept-source-agreements *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "  ✓ DuckDB CLI already installed" -ForegroundColor Green
+    } else {
+        winget install -e --id DuckDB.cli --accept-package-agreements --accept-source-agreements --disable-interactivity
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "  ✓ DuckDB CLI installed (winget)" -ForegroundColor Green
+        } else {
+            # manual fallback
+            $duckUrl = "https://github.com/duckdb/duckdb/releases/latest/download/duckdb-cli-windows-amd64.zip"
+            $duckZip = "$env:TEMP\duckdb.zip"
+            $duckDir = "C:\Tools\duckdb"
+            Invoke-WebRequest -Uri $duckUrl -OutFile $duckZip -ErrorAction Stop
+            Expand-Archive -Path $duckZip -DestinationPath $duckDir -Force
+            Remove-Item $duckZip -Force -ErrorAction SilentlyContinue
+            Add-ToPath -Dir $duckDir -Scope Machine
+            Write-Host "  ✓ DuckDB CLI extracted to $duckDir" -ForegroundColor Green
         }
-        Write-Host "  ✓ DuckDB CLI extracted to $duckDir" -ForegroundColor Green
     }
 } catch {
-    Write-Host "  ⚠ DuckDB: download from https://duckdb.org/docs/installation/" -ForegroundColor DarkYellow
+    Add-Failure "DuckDB CLI install failed: $_ – download from https://duckdb.org/docs/installation/"
 }
 
-Install-WingetPkg -Id "PostgreSQL.PostgreSQL" -Name "PostgreSQL"   # installs server + tools; adjust version if prompted
+Install-WingetPkg -Id "PostgreSQL.PostgreSQL.17" -Name "PostgreSQL 17"   # installs server + tools; adjust versioned ID if prompted
 
 # ------------------------------------------------------------
 Write-Section "7. Java ecosystem – JDK, Maven, Tomcat + environment variables"
@@ -230,9 +302,9 @@ Write-Host "`n=== Java toolchain (JDK 25 LTS + Maven + Tomcat) ===" -ForegroundC
 # Install current LTS JDK (Eclipse Temurin 25)
 Install-WingetPkg -Id "EclipseAdoptium.Temurin.25.JDK" -Name "Eclipse Temurin JDK 25 (LTS)"
 
-# Detect installed JDK path (Temurin default location)
+# Detect installed JDK path (Temurin default location); sort by parsed version, not name
 $jdkRoot = Get-ChildItem "C:\Program Files\Eclipse Adoptium" -Directory -Filter "jdk-25*" -ErrorAction SilentlyContinue |
-           Sort-Object Name -Descending |
+           Sort-Object -Descending -Property { if ($_.Name -match 'jdk-(\d+\.\d+\.\d+)') { [version]$Matches[1] } else { [version]'0.0.0' } } |
            Select-Object -First 1 -ExpandProperty FullName
 
 if (-not $jdkRoot) {
@@ -253,41 +325,59 @@ if ($jdkRoot -and (Test-Path "$jdkRoot\bin\java.exe")) {
     Set-PermanentEnv -Name "JAVA_HOME" -Value $jdkRoot -Scope Machine
     Add-ToPath -Dir "$jdkRoot\bin" -Scope Machine
 } else {
-    Write-Warning "Could not auto-detect JDK installation path. Please set JAVA_HOME manually after install."
+    Add-Failure "Could not auto-detect JDK 25 installation path – set JAVA_HOME manually after install"
 }
 
-# Maven – download latest binary distribution (winget support is limited/unreliable)
-$mavenVersion = "3.9.9"   # update as needed; check https://maven.apache.org/download.cgi
+# Maven – pinned binary distribution from the Apache archive (dlcdn only keeps current releases)
+$mavenVersion = "3.9.9"   # update version + hash together; check https://maven.apache.org/download.cgi
+$mavenSha256 = "4EC3F26FB1A692473AEA0235C300BD20F0F9FE741947C82C1234CEFD76AC3A3C"
 $mavenZip = "$env:TEMP\apache-maven-$mavenVersion-bin.zip"
 $mavenRoot = "C:\Tools\apache-maven-$mavenVersion"
 
 if (-not (Test-Path "$mavenRoot\bin\mvn.cmd")) {
     Write-Host "Downloading Apache Maven $mavenVersion ..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri "https://dlcdn.apache.org/maven/maven-3/$mavenVersion/binaries/apache-maven-$mavenVersion-bin.zip" `
-                      -OutFile $mavenZip -UseBasicParsing
-    New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
-    Expand-Archive -Path $mavenZip -DestinationPath "C:\Tools" -Force
-    Remove-Item $mavenZip -Force
+    try {
+        Invoke-WebRequest -Uri "https://archive.apache.org/dist/maven/maven-3/$mavenVersion/binaries/apache-maven-$mavenVersion-bin.zip" `
+                          -OutFile $mavenZip -UseBasicParsing -ErrorAction Stop
+        $mavenActual = (Get-FileHash $mavenZip -Algorithm SHA256).Hash
+        if ($mavenActual -ne $mavenSha256) { throw "SHA256 mismatch for Maven zip (expected $mavenSha256, got $mavenActual)" }
+        New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
+        Expand-Archive -Path $mavenZip -DestinationPath "C:\Tools" -Force
+        Remove-Item $mavenZip -Force
+    } catch {
+        Remove-Item $mavenZip -Force -ErrorAction SilentlyContinue
+        Write-Host "  ⚠ Maven download/extract failed: $_" -ForegroundColor DarkYellow
+    }
 }
 
 if (Test-Path "$mavenRoot\bin\mvn.cmd") {
     Set-PermanentEnv -Name "MAVEN_HOME" -Value $mavenRoot -Scope Machine
     Add-ToPath -Dir "$mavenRoot\bin" -Scope Machine
     Write-Host "Maven installed at $mavenRoot" -ForegroundColor Green
+} else {
+    Add-Failure "Maven not present at $mavenRoot\bin\mvn.cmd after install attempt"
 }
 
-# Tomcat – download current stable (11.x recommended for modern Jakarta EE)
-$tomcatVersion = "11.0.30"   # update as needed; check https://tomcat.apache.org/
+# Tomcat – pinned release from the Apache archive (11.x for modern Jakarta EE)
+$tomcatVersion = "11.0.30"   # update version + hash together; check https://tomcat.apache.org/
+$tomcatSha256 = "7DD0A748ABB3F572DBE6CC69778373F9579BDADB5FE78E046837DB0593150E41"
 $tomcatZip = "$env:TEMP\apache-tomcat-$tomcatVersion-windows-x64.zip"
 $tomcatRoot = "C:\Tools\apache-tomcat-$tomcatVersion"
 
 if (-not (Test-Path "$tomcatRoot\bin\catalina.bat")) {
     Write-Host "Downloading Apache Tomcat $tomcatVersion ..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri "https://dlcdn.apache.org/tomcat/tomcat-11/v$tomcatVersion/bin/apache-tomcat-$tomcatVersion-windows-x64.zip" `
-                      -OutFile $tomcatZip -UseBasicParsing
-    New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
-    Expand-Archive -Path $tomcatZip -DestinationPath "C:\Tools" -Force
-    Remove-Item $tomcatZip -Force
+    try {
+        Invoke-WebRequest -Uri "https://archive.apache.org/dist/tomcat/tomcat-11/v$tomcatVersion/bin/apache-tomcat-$tomcatVersion-windows-x64.zip" `
+                          -OutFile $tomcatZip -UseBasicParsing -ErrorAction Stop
+        $tomcatActual = (Get-FileHash $tomcatZip -Algorithm SHA256).Hash
+        if ($tomcatActual -ne $tomcatSha256) { throw "SHA256 mismatch for Tomcat zip (expected $tomcatSha256, got $tomcatActual)" }
+        New-Item -ItemType Directory -Path "C:\Tools" -Force | Out-Null
+        Expand-Archive -Path $tomcatZip -DestinationPath "C:\Tools" -Force
+        Remove-Item $tomcatZip -Force
+    } catch {
+        Remove-Item $tomcatZip -Force -ErrorAction SilentlyContinue
+        Write-Host "  ⚠ Tomcat download/extract failed: $_" -ForegroundColor DarkYellow
+    }
 }
 
 if (Test-Path "$tomcatRoot\bin\catalina.bat") {
@@ -295,18 +385,23 @@ if (Test-Path "$tomcatRoot\bin\catalina.bat") {
     # Optional: also set CATALINA_BASE if you want a separate instance later
     Add-ToPath -Dir "$tomcatRoot\bin" -Scope Machine
     Write-Host "Tomcat installed at $tomcatRoot (CATALINA_HOME set)" -ForegroundColor Green
+} else {
+    Add-Failure "Tomcat not present at $tomcatRoot\bin\catalina.bat after install attempt"
 }
 
 Refresh-Path
 
-# Quick verification (will show in current session)
+# Quick verification based on the files this script installs (not pre-existing session env)
 Write-Host "`nVerification:" -ForegroundColor Cyan
-Write-Host "JAVA_HOME   = $env:JAVA_HOME"
-Write-Host "CATALINA_HOME = $env:CATALINA_HOME"
-Write-Host "MAVEN_HOME  = $env:MAVEN_HOME"
-java -version 2>&1 | Select-Object -First 1
-mvn -version 2>&1 | Select-Object -First 3
-Write-Host "Tomcat catalina.bat present: $(Test-Path "$env:CATALINA_HOME\bin\catalina.bat")"
+# Presence failures above already recorded a failure each; here we only report the script's own roots
+$javaExeOk = $jdkRoot -and (Test-Path "$jdkRoot\bin\java.exe")
+Write-Host "JAVA_HOME set by script: $javaExeOk ($jdkRoot)"
+$mvnOk = Test-Path "$mavenRoot\bin\mvn.cmd"
+Write-Host "MAVEN_HOME set by script: $mvnOk ($mavenRoot)"
+$catalinaOk = Test-Path "$tomcatRoot\bin\catalina.bat"
+Write-Host "CATALINA_HOME set by script: $catalinaOk ($tomcatRoot)"
+if (Get-Command java -ErrorAction SilentlyContinue) { java -version 2>&1 | Select-Object -First 1 }
+if (Get-Command mvn -ErrorAction SilentlyContinue) { mvn -version 2>&1 | Select-Object -First 3 }
 
 # ------------------------------------------------------------
 Write-Section "8. Bruno (API client)"
@@ -319,11 +414,7 @@ Write-Section "9. Kubernetes & IaC – k9s, kubectl, Helm, Terraform"
 Install-WingetPkg -Id "Kubernetes.kubectl" -Name "kubectl"
 Install-WingetPkg -Id "Helm.Helm" -Name "Helm"
 Install-WingetPkg -Id "Hashicorp.Terraform" -Name "Terraform"
-# k9s
-winget install -e --id derailed.k9s --accept-package-agreements --accept-source-agreements --disable-interactivity 2>$null
-if ($LASTEXITCODE -ne 0) {
-    winget install k9s --accept-package-agreements --accept-source-agreements --disable-interactivity
-}
+Install-WingetPkg -Id "Derailed.k9s" -Name "k9s"
 
 # ------------------------------------------------------------
 Write-Section "10. Traefik (binary)"
@@ -334,18 +425,27 @@ try {
     $trAsset = $trRel.assets | Where-Object { $_.name -match "windows_amd64\.zip" } | Select-Object -First 1
     if ($trAsset) {
         $trZip = "$env:TEMP\traefik.zip"
-        $trDir = "$env:LOCALAPPDATA\traefik"
-        Invoke-WebRequest -Uri $trAsset.browser_download_url -OutFile $trZip
+        $trDir = "C:\Tools\traefik"
+        Invoke-WebRequest -Uri $trAsset.browser_download_url -OutFile $trZip -ErrorAction Stop
+        # Verify against the release checksums file before extracting/running anything
+        $trSumsUrl = $trAsset.browser_download_url -replace '_windows_amd64\.zip$', '_checksums.txt'
+        $trSumsPath = "$env:TEMP\traefik-checksums.txt"
+        Invoke-WebRequest -Uri $trSumsUrl -OutFile $trSumsPath -ErrorAction Stop
+        $expected = (Get-Content $trSumsPath | Where-Object { $_ -match [regex]::Escape($trAsset.name) } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+        Remove-Item $trSumsPath -Force -ErrorAction SilentlyContinue
+        if (-not $expected) { throw "Could not find checksum for $($trAsset.name) in release checksums file" }
+        $trActual = (Get-FileHash $trZip -Algorithm SHA256).Hash
+        if ($trActual -ine $expected) { throw "SHA256 mismatch for Traefik zip (expected $expected, got $trActual)" }
         New-Item -ItemType Directory -Force -Path $trDir | Out-Null
         Expand-Archive -Path $trZip -DestinationPath $trDir -Force
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($userPath -notlike "*$trDir*") {
-            [Environment]::SetEnvironmentVariable("Path", "$userPath;$trDir", "User")
-        }
-        Write-Host "  ✓ Traefik placed in $trDir" -ForegroundColor Green
+        Remove-Item $trZip -Force -ErrorAction SilentlyContinue
+        Add-ToPath -Dir $trDir -Scope Machine
+        Write-Host "  ✓ Traefik placed in $trDir (checksum verified)" -ForegroundColor Green
+    } else {
+        Add-Failure "Traefik: no windows_amd64 asset found in latest release – see https://github.com/traefik/traefik/releases"
     }
 } catch {
-    Write-Host "  ⚠ Traefik: https://github.com/traefik/traefik/releases" -ForegroundColor DarkYellow
+    Add-Failure "Traefik download/verification failed: $_ – see https://github.com/traefik/traefik/releases"
 }
 
 # ------------------------------------------------------------
@@ -361,8 +461,8 @@ Write-Host @"
   podman run -d --name grafana -p 3000:3000 grafana/grafana-oss
 "@ -ForegroundColor Gray
 
-# Optional native installs via winget if available
-winget install -e --id GrafanaLabs.Grafana --accept-package-agreements --accept-source-agreements --disable-interactivity 2>$null
+# Optional native install via winget
+Install-WingetPkg -Id "GrafanaLabs.Grafana.OSS" -Name "Grafana OSS"
 # Prometheus rarely has a clean winget package; prefer container or manual zip from https://prometheus.io/download/
 
 # ------------------------------------------------------------
@@ -370,12 +470,19 @@ Write-Section "12. WSL"
 # ------------------------------------------------------------
 Write-Host "→ Enabling WSL + installing default Ubuntu distro ..." -ForegroundColor Yellow
 try {
-    wsl --install --no-distribution 2>$null   # enable features
-    wsl --install -d Ubuntu                    # or Ubuntu-24.04 etc.
-    Write-Host "  ✓ WSL install initiated (reboot may be required)" -ForegroundColor Green
+    wsl --install --no-distribution   # enable features
+    if ($LASTEXITCODE -ne 0) {
+        Add-Failure "WSL feature enable failed (exit $LASTEXITCODE) – run manually: wsl --install"
+    } else {
+        wsl --install -d Ubuntu        # or Ubuntu-24.04 etc.
+        if ($LASTEXITCODE -ne 0) {
+            Add-Failure "WSL Ubuntu install failed (exit $LASTEXITCODE) – reboot if prompted, then run: wsl --install -d Ubuntu"
+        } else {
+            Write-Host "  ✓ WSL + Ubuntu install initiated (reboot may be required, then finish Ubuntu setup on first launch)" -ForegroundColor Green
+        }
+    }
 } catch {
-    Write-Host "  ⚠ Run manually: wsl --install" -ForegroundColor DarkYellow
-    Write-Host "    Then: wsl --install -d Ubuntu" -ForegroundColor DarkYellow
+    Add-Failure "WSL setup failed: $_ – run manually: wsl --install, then: wsl --install -d Ubuntu"
 }
 
 # ------------------------------------------------------------
@@ -388,7 +495,7 @@ Recommended next steps:
 1. Restart the terminal (or reboot) so PATH changes take effect.
 2. Authenticate tools:
    - gh auth login
-   - gh extension install github/gh-copilot   (if not done)
+   - copilot   (GitHub Copilot CLI; sign in on first run)
    - cline auth
    - fj auth login   (point at your local Forgejo)
 3. Start Podman Desktop and initialize a Podman machine if needed.
@@ -416,3 +523,11 @@ Optional: Ollama for local models – winget install Ollama.Ollama (or download 
 
 Script finished. Some downloaders (OpenIDEA, Theia, Tomcat, fj, Traefik) may need manual confirmation or version pinning.
 "@ -ForegroundColor Green
+
+if ($script:Failures.Count -gt 0) {
+    Write-Host "`nCompleted WITH $($script:Failures.Count) failure(s):" -ForegroundColor Red
+    $script:Failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    $host.SetShouldExit(1)
+} else {
+    Write-Host "`nAll tracked installations succeeded." -ForegroundColor Green
+}
